@@ -67,6 +67,15 @@ jobs:
         run: |
           mkdir -p out/ZenPortable/App
           cp -r "$SRC"/. out/ZenPortable/App/
+          # Policy-based update lock: works on every PC, unlike per-install update settings.
+          mkdir -p out/ZenPortable/App/distribution
+          python3 - out/ZenPortable/App/distribution/policies.json <<'PY'
+          import json, os, sys
+          p = sys.argv[1]
+          d = json.load(open(p)) if os.path.exists(p) else {}
+          d.setdefault("policies", {})["DisableAppUpdate"] = True
+          json.dump(d, open(p, "w"), indent=2)
+          PY
           cp zen-portable.exe out/ZenPortable/
           echo "${{ steps.v.outputs.tag }}" > out/ZenPortable/App/version.txt
           cd out
