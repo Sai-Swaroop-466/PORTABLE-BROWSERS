@@ -81,6 +81,8 @@ jobs:
         run: |
           mkdir -p out/VivaldiPortable/App
           cp -r "$SRC"/. out/VivaldiPortable/App/
+          # The update notifier registers a startup entry and auto-updates on every PC; remove it.
+          find out/VivaldiPortable/App -iname 'update_notifier.exe' -print -delete
           cp vivaldi-portable.exe out/VivaldiPortable/
           echo "${{ steps.v.outputs.tag }}" > out/VivaldiPortable/App/version.txt
           [ -f version.dll ] || { echo 'version.dll missing from repo root'; exit 1; }
