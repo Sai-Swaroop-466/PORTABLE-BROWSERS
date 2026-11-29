@@ -31,6 +31,8 @@ user_pref("browser.cache.memory.enable", true);
 user_pref("browser.cache.memory.capacity", 262144);
 user_pref("datareporting.healthreport.uploadEnabled", false);
 user_pref("toolkit.telemetry.enabled", false);
+user_pref("browser.startup.windowsLaunchOnLogin.enabled", false);
+user_pref("app.update.background.enabled", false);
 `
 
 var root, data, stage string
@@ -80,6 +82,7 @@ func main() {
 			"--disable-encryption",
 			"--disable-machine-id",
 			"--password-store=basic",
+			"--disable-background-mode",
 			"--disable-breakpad",
 			"--no-report-upload",
 			"--disable-logging",
@@ -89,10 +92,7 @@ func main() {
 		}
 	default:
 		bin = filepath.Join(root, "App", "zen.exe")
-		up := filepath.Join(profile, "user.js")
-		if !exists(up) {
-			os.WriteFile(up, []byte(zenPrefs), 0o644)
-		}
+		ensurePrefs(filepath.Join(profile, "user.js"), zenPrefs)
 		args = []string{"--profile", profile, "--no-remote"}
 	}
 	args = append(args, os.Args[1:]...)
@@ -289,4 +289,33 @@ func extractApp(zipPath, dest string) error {
 		}
 	}
 	return nil
+}
+
+// Adds any missing managed prefs to user.js without touching lines the user added.
+func ensurePrefs(path, prefs string) {
+	existing, _ := os.ReadFile(path)
+	cur := string(existing)
+	var add strings.Builder
+	for _, line := range strings.Split(prefs, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, `"`)
+		if i < 0 {
+			continue
+		}
+		j := strings.Index(line[i+1:], `"`)
+		if j < 0 {
+			continue
+		}
+		name := line[i+1 : i+1+j]
+		if !strings.Contains(cur, `"`+name+`"`) {
+			add.WriteString(line + "\n")
+		}
+	}
+	if add.Len() == 0 {
+		return
+	}
+	if cur != "" && !strings.HasSuffix(cur, "\n") {
+		cur += "\n"
+	}
+	os.WriteFile(path, []byte(cur+add.String()), 0o644)
 }
