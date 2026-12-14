@@ -8,6 +8,13 @@ release when upstream has a new version.
 - `ZenPortable-windows-x64.zip` -> run `zen-portable.exe`
 - `VivaldiPortable-windows-x64.zip` -> run `vivaldi-portable.exe`
 
+## Official Release Notes
+
+- Vivaldi - https://vivaldi.com/blog/desktop/
+- Zen - https://zen-browser.app/release-notes/
+
+
+
 ## Layout
     ZenPortable/
       zen-portable.exe   launcher + self-updater
