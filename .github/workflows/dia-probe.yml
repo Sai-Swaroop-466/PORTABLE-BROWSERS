@@ -1,6 +1,6 @@
 name: Dia probe (diagnostics only)
 
-# Manual only. Downloads the official Dia installer on a Windows runner, tries to install it,
+# Manual only. Finds the official Windows installer of Dia, installs it on a Windows runner
 # and PRINTS what it finds (files, update components, startup entries) into the log.
 # It does not upload, publish or store any Dia files.
 
@@ -13,65 +13,100 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
-      - name: Download official installer
+      - name: Find and download the Windows installer
         shell: pwsh
         run: |
-          $candidates = @(
-            'https://releases.diabrowser.com/DiaInstaller.exe',
-            'https://releases.diabrowser.com/windows/DiaInstaller.exe',
-            'https://releases.diabrowser.com/Dia-latest.exe'
-          )
-          try {
-            $html = (Invoke-WebRequest -UseBasicParsing 'https://www.diabrowser.com/windows').Content
-            $found = [regex]::Matches($html, 'https://[^"''\s<>\\]*(DiaInstaller|releases\.diabrowser)[^"''\s<>\\]*') | ForEach-Object { $_.Value } | Select-Object -Unique
-            Write-Host "Links found on the Windows page:"; $found
-            $candidates = @($found) + $candidates
-          } catch { Write-Host "Could not read the Windows page: $_" }
-          $ok = $false
-          foreach ($u in $candidates) {
+          $pages = @('https://www.diabrowser.com/windows', 'https://www.diabrowser.com/', 'https://www.diabrowser.com/apps')
+          $links = @()
+          foreach ($pg in $pages) {
             try {
-              Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile DiaInstaller.exe -TimeoutSec 300
-              if ((Get-Item DiaInstaller.exe).Length -gt 500000) { Write-Host "Downloaded from $u"; $ok = $true; break }
+              $html = (Invoke-WebRequest -UseBasicParsing $pg).Content
+              $html = $html -replace '\\u002F','/' -replace '\\/','/'
+              $found = [regex]::Matches($html, 'https://[^"''\s<>\\)]+') | ForEach-Object { $_.Value }
+              $links += $found | Where-Object { $_ -match 'diabrowser' -and $_ -match 'releases|download|install|\.exe|\.msi|\.msix|\.appx|\.dmg' }
+            } catch { Write-Host "Could not read ${pg}: $_" }
+          }
+          $links = $links | Select-Object -Unique
+          Write-Host "---- download-related links found on diabrowser.com ----"
+          $links
+          $candidates = @($links | Where-Object { $_ -match '\.(exe|msi|msix|appx|appinstaller)(\?|$)' }) + @(
+            'https://releases.diabrowser.com/DiaInstaller.exe',
+            'https://releases.diabrowser.com/windows/DiaInstaller.exe'
+          )
+          $ok = $false
+          foreach ($u in ($candidates | Select-Object -Unique)) {
+            try {
+              Write-Host "trying $u"
+              Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile dia_download.bin -TimeoutSec 900
+              $fs = [System.IO.File]::OpenRead((Resolve-Path dia_download.bin)); $b = New-Object byte[] 4; $null = $fs.Read($b, 0, 4); $fs.Close()
+              $isExe = ($b[0] -eq 0x4D -and $b[1] -eq 0x5A)
+              $isMsi = ($b[0] -eq 0xD0 -and $b[1] -eq 0xCF)
+              $isZip = ($b[0] -eq 0x50 -and $b[1] -eq 0x4B)
+              if ($isExe -or $isMsi -or $isZip) {
+                $ext = if ($isMsi) { '.msi' } elseif ($isZip) { '.msix' } else { '.exe' }
+                Move-Item dia_download.bin "DiaInstaller$ext" -Force
+                Write-Host "Windows installer downloaded from $u as DiaInstaller$ext"
+                "INSTALLER=DiaInstaller$ext" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                $ok = $true; break
+              }
+              Write-Host "not a Windows installer (first bytes: $($b -join ' ')), skipping"
+              Remove-Item dia_download.bin -Force
             } catch { Write-Host "failed: $u" }
           }
-          if (-not $ok) { throw "Could not download the installer (see the list above)" }
+          if (-not $ok) { Write-Host "No Windows installer found. The links above show what the site offers."; exit 1 }
 
       - name: Inspect installer
         shell: pwsh
         run: |
-          Get-Item DiaInstaller.exe | Select-Object Name, Length | Format-List
-          Get-AuthenticodeSignature DiaInstaller.exe | Format-List Status, @{n='Signer';e={$_.SignerCertificate.Subject}}
-          (Get-Item DiaInstaller.exe).VersionInfo | Format-List ProductName, ProductVersion, FileDescription, OriginalFilename
+          Get-Item $env:INSTALLER | Select-Object Name, Length | Format-List
+          Get-AuthenticodeSignature $env:INSTALLER | Format-List Status, @{n='Signer';e={$_.SignerCertificate.Subject}}
+          (Get-Item $env:INSTALLER).VersionInfo | Format-List ProductName, ProductVersion, FileDescription, OriginalFilename
           Write-Host "---- 7-Zip view of the installer ----"
-          & "C:\Program Files\7-Zip\7z.exe" l DiaInstaller.exe | Select-Object -First 70
+          & "C:\Program Files\7-Zip\7z.exe" l $env:INSTALLER | Select-Object -First 80
+          exit 0
 
       - name: Snapshot before install
         shell: pwsh
         run: |
-          schtasks /query /fo csv 2>$null | ConvertFrom-Csv | Select-Object -ExpandProperty TaskName | Sort-Object -Unique | Out-File before_tasks.txt
-          reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" 2>$null | Out-File before_run.txt
-          Get-Service | Select-Object -ExpandProperty Name | Sort-Object | Out-File before_services.txt
+          try { schtasks /query /fo csv 2>$null | ConvertFrom-Csv | Select-Object -ExpandProperty TaskName | Sort-Object -Unique | Out-File before_tasks.txt } catch {}
+          try { reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" 2>$null | Out-File before_run.txt } catch {}
+          try { Get-Service | Select-Object -ExpandProperty Name | Sort-Object | Out-File before_services.txt } catch {}
+          exit 0
 
       - name: Try silent install
         shell: pwsh
         run: |
-          $attempts = @('/S', '--silent', '/VERYSILENT', '/quiet', '-s')
-          foreach ($a in $attempts) {
-            Write-Host "=== trying: DiaInstaller.exe $a ==="
-            $p = Start-Process -FilePath .\DiaInstaller.exe -ArgumentList $a -PassThru
-            if (-not $p.WaitForExit(300000)) { Write-Host "timed out, killing"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-            else { Write-Host "exit code: $($p.ExitCode)" }
-            Start-Sleep -Seconds 20
-            $hit = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -Filter 'dia*.exe' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1000000 } | Select-Object -First 1
-            if ($hit) { Write-Host "Dia found: $($hit.FullName)"; break }
+          function Find-Dia {
+            Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -Filter 'dia*.exe' -ErrorAction SilentlyContinue |
+              Where-Object { $_.Length -gt 1000000 } | Select-Object -First 1
           }
+          if ($env:INSTALLER -like '*.msi') {
+            Start-Process msiexec.exe -ArgumentList "/i `"$PWD\$($env:INSTALLER)`" /qn /norestart" -Wait
+          } elseif ($env:INSTALLER -like '*.msix') {
+            Add-AppxPackage -Path ".\$($env:INSTALLER)"
+          } else {
+            foreach ($a in @('/S', '--silent', '/VERYSILENT', '/quiet', '-s')) {
+              Write-Host "=== trying: $($env:INSTALLER) $a ==="
+              $p = Start-Process -FilePath ".\$($env:INSTALLER)" -ArgumentList $a -PassThru
+              if (-not $p.WaitForExit(300000)) { Write-Host "timed out, killing"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+              else { Write-Host "exit code: $($p.ExitCode)" }
+              Start-Sleep -Seconds 20
+              $hit = Find-Dia
+              if ($hit) { Write-Host "Dia found: $($hit.FullName)"; break }
+            }
+          }
+          Start-Sleep -Seconds 20
+          $hit = Find-Dia
+          if ($hit) { Write-Host "Dia found: $($hit.FullName)" } else { Write-Host "Dia not found after install attempts" }
+          exit 0
 
       - name: Report what was installed
         shell: pwsh
         run: |
-          $exes = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\(Dia|The Browser Company|Atlassian)[^\\]*\\' }
+          $roots = @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData)
+          $exes = Get-ChildItem -Path $roots -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\(Dia|The Browser Company|Atlassian)[^\\]*\\' }
           Write-Host "---- executables under Dia folders ----"
           $exes | Select-Object FullName, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize -Wrap
           $dirs = $exes | ForEach-Object { $_.DirectoryName } | Select-Object -Unique
@@ -80,18 +115,23 @@ jobs:
             Get-ChildItem $d | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
           }
           Write-Host "---- update-related files ----"
-          Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -ErrorAction SilentlyContinue |
+          Get-ChildItem -Path $roots -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '(Dia|BrowserCompany|Atlassian)' -and $_.Name -match 'updat|squirrel|elevation|notifier|omaha' } |
             Select-Object -First 40 FullName | Format-Table -AutoSize -Wrap
           Write-Host "---- new scheduled tasks ----"
-          $after = schtasks /query /fo csv 2>$null | ConvertFrom-Csv | Select-Object -ExpandProperty TaskName | Sort-Object -Unique
-          Compare-Object (Get-Content before_tasks.txt) $after | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject }
-          Write-Host "---- new Run entries ----"
+          try {
+            $after = schtasks /query /fo csv 2>$null | ConvertFrom-Csv | Select-Object -ExpandProperty TaskName | Sort-Object -Unique
+            Compare-Object (Get-Content before_tasks.txt) $after | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject }
+          } catch {}
+          Write-Host "---- Run entries ----"
           reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" 2>$null
           Write-Host "---- new services ----"
-          $svc = Get-Service | Select-Object -ExpandProperty Name | Sort-Object
-          Compare-Object (Get-Content before_services.txt) $svc | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject }
+          try {
+            $svc = Get-Service | Select-Object -ExpandProperty Name | Sort-Object
+            Compare-Object (Get-Content before_services.txt) $svc | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject }
+          } catch {}
           Write-Host "---- registry keys mentioning Dia ----"
           Get-ChildItem HKCU:\Software -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Dia|BrowserCompany|Atlassian' } | Select-Object -ExpandProperty Name
           Write-Host "---- profile folder candidates ----"
           Get-ChildItem $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Dia|BrowserCompany|Atlassian' } | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName | Select-Object -ExpandProperty Name }
+          exit 0
