@@ -1,0 +1,73 @@
+name: Dia probe 2 (diagnostics only)
+
+# Manual only. Reads Dia's official .appinstaller file, downloads the package it points to,
+# lists what is inside and tests whether Dia starts when simply unpacked into a folder.
+# It prints to the log only. It does not upload, publish or store any Dia files.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: A - Read the official .appinstaller file
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://releases.diabrowser.com/windows/release/Dia.x64.appinstaller' -OutFile Dia.x64.appinstaller
+          Get-Content Dia.x64.appinstaller -Raw
+          exit 0
+
+      - name: B - Download the package and list what is inside
+        shell: pwsh
+        run: |
+          [xml]$x = Get-Content Dia.x64.appinstaller -Raw
+          $main = $x.AppInstaller.MainPackage
+          if (-not $main) { $main = $x.AppInstaller.MainBundle }
+          $uri = $main.Uri
+          if ($uri -notmatch '^https?://') { $uri = 'https://releases.diabrowser.com/windows/release/' + $uri }
+          Write-Host "Package: $($main.Name)  version $($main.Version)  ->  $uri"
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile dia_pkg.zip -TimeoutSec 1800
+          Get-Item dia_pkg.zip | Select-Object Name, Length | Format-List
+          $z = "C:\Program Files\7-Zip\7z.exe"
+          Write-Host "---- first entries of the package ----"
+          & $z l dia_pkg.zip | Select-Object -First 70
+          & $z x dia_pkg.zip -oDia_unpacked -y | Out-Null
+          $inner = Get-ChildItem Dia_unpacked -Recurse -Include *.msix, *.appx -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'x64' } | Select-Object -First 1
+          if ($inner) { Write-Host "Bundle detected, unpacking $($inner.Name)"; & $z x $inner.FullName -oDia_app -y | Out-Null } else { Move-Item Dia_unpacked Dia_app }
+          Write-Host "---- AppxManifest.xml (start) ----"
+          $m = Get-Content Dia_app\AppxManifest.xml -Raw
+          $m.Substring(0, [Math]::Min(7000, $m.Length))
+          Write-Host "---- top level of the unpacked app ----"
+          Get-ChildItem Dia_app | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
+          Write-Host "---- 25 largest files ----"
+          Get-ChildItem Dia_app -Recurse -File | Sort-Object Length -Descending | Select-Object -First 25 @{n='Path';e={$_.FullName.Replace("$PWD\Dia_app\",'')}}, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize -Wrap
+          Write-Host "---- executables ----"
+          Get-ChildItem Dia_app -Recurse -Filter *.exe | Select-Object @{n='Path';e={$_.FullName.Replace("$PWD\Dia_app\",'')}}, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize -Wrap
+          exit 0
+
+      - name: C - Does Dia start when only unpacked?
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem Dia_app -Recurse -Filter 'Dia.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Host "Dia.exe not found in the unpacked package"; exit 0 }
+          Write-Host "Starting $($exe.FullName)"
+          $prof = "$PWD\probe_profile"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--user-data-dir=`"$prof`"", "--no-first-run" -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          Start-Sleep -Seconds 40
+          if ($p.HasExited) { Write-Host "Dia exited early, exit code $($p.ExitCode)" } else { Write-Host "Dia is still running after 40 s" }
+          Write-Host "---- processes ----"
+          Get-Process | Where-Object { $_.Name -match '^dia' } | Select-Object Name, Id | Format-Table -AutoSize
+          Write-Host "---- output ----"
+          Get-Content out.txt, err.txt -TotalCount 40 -ErrorAction SilentlyContinue
+          Write-Host "---- profile folder created by --user-data-dir ----"
+          Get-ChildItem $prof -ErrorAction SilentlyContinue | Select-Object -First 30 Name
+          Write-Host "---- Run entries / scheduled tasks / folders in AppData that Dia created ----"
+          reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" 2>$null
+          Get-ChildItem $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Dia|BrowserCompany|The Browser' } | Select-Object -ExpandProperty FullName
+          Get-Process | Where-Object { $_.Name -match '^dia' } | Stop-Process -Force -ErrorAction SilentlyContinue
+          exit 0
