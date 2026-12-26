@@ -1,0 +1,97 @@
+name: Dia probe (diagnostics only)
+
+# Manual only. Downloads the official Dia installer on a Windows runner, tries to install it,
+# and PRINTS what it finds (files, update components, startup entries) into the log.
+# It does not upload, publish or store any Dia files.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Download official installer
+        shell: pwsh
+        run: |
+          $candidates = @(
+            'https://releases.diabrowser.com/DiaInstaller.exe',
+            'https://releases.diabrowser.com/windows/DiaInstaller.exe',
+            'https://releases.diabrowser.com/Dia-latest.exe'
+          )
+          try {
+            $html = (Invoke-WebRequest -UseBasicParsing 'https://www.diabrowser.com/windows').Content
+            $found = [regex]::Matches($html, 'https://[^"''\s<>\\]*(DiaInstaller|releases\.diabrowser)[^"''\s<>\\]*') | ForEach-Object { $_.Value } | Select-Object -Unique
+            Write-Host "Links found on the Windows page:"; $found
+            $candidates = @($found) + $candidates
+          } catch { Write-Host "Could not read the Windows page: $_" }
+          $ok = $false
+          foreach ($u in $candidates) {
+            try {
+              Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile DiaInstaller.exe -TimeoutSec 300
+              if ((Get-Item DiaInstaller.exe).Length -gt 500000) { Write-Host "Downloaded from $u"; $ok = $true; break }
+            } catch { Write-Host "failed: $u" }
+          }
+          if (-not $ok) { throw "Could not download the installer (see the list above)" }
+
+      - name: Inspect installer
+        shell: pwsh
+        run: |
+          Get-Item DiaInstaller.exe | Select-Object Name, Length | Format-List
+          Get-AuthenticodeSignature DiaInstaller.exe | Format-List Status, @{n='Signer';e={$_.SignerCertificate.Subject}}
+          (Get-Item DiaInstaller.exe).VersionInfo | Format-List ProductName, ProductVersion, FileDescription, OriginalFilename
+          Write-Host "---- 7-Zip view of the installer ----"
+          & "C:\Program Files\7-Zip\7z.exe" l DiaInstaller.exe | Select-Object -First 70
+
+      - name: Snapshot before install
+        shell: pwsh
+        run: |
+          schtasks /query /fo csv 2>$null | ConvertFrom-Csv | Select-Object -ExpandProperty TaskName | Sort-Object -Unique | Out-File before_tasks.txt
+          reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" 2>$null | Out-File before_run.txt
+          Get-Service | Select-Object -ExpandProperty Name | Sort-Object | Out-File before_services.txt
+
+      - name: Try silent install
+        shell: pwsh
+        run: |
+          $attempts = @('/S', '--silent', '/VERYSILENT', '/quiet', '-s')
+          foreach ($a in $attempts) {
+            Write-Host "=== trying: DiaInstaller.exe $a ==="
+            $p = Start-Process -FilePath .\DiaInstaller.exe -ArgumentList $a -PassThru
+            if (-not $p.WaitForExit(300000)) { Write-Host "timed out, killing"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            else { Write-Host "exit code: $($p.ExitCode)" }
+            Start-Sleep -Seconds 20
+            $hit = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -Filter 'dia*.exe' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1000000 } | Select-Object -First 1
+            if ($hit) { Write-Host "Dia found: $($hit.FullName)"; break }
+          }
+
+      - name: Report what was installed
+        shell: pwsh
+        run: |
+          $exes = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\(Dia|The Browser Company|Atlassian)[^\\]*\\' }
+          Write-Host "---- executables under Dia folders ----"
+          $exes | Select-Object FullName, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize -Wrap
+          $dirs = $exes | ForEach-Object { $_.DirectoryName } | Select-Object -Unique
+          foreach ($d in $dirs | Select-Object -First 6) {
+            Write-Host "---- top-level of $d ----"
+            Get-ChildItem $d | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
+          }
+          Write-Host "---- update-related files ----"
+          Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '(Dia|BrowserCompany|Atlassian)' -and $_.Name -match 'updat|squirrel|elevation|notifier|omaha' } |
+            Select-Object -First 40 FullName | Format-Table -AutoSize -Wrap
+          Write-Host "---- new scheduled tasks ----"
+          $after = schtasks /query /fo csv 2>$null | ConvertFrom-Csv | Select-Object -ExpandProperty TaskName | Sort-Object -Unique
+          Compare-Object (Get-Content before_tasks.txt) $after | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject }
+          Write-Host "---- new Run entries ----"
+          reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" 2>$null
+          Write-Host "---- new services ----"
+          $svc = Get-Service | Select-Object -ExpandProperty Name | Sort-Object
+          Compare-Object (Get-Content before_services.txt) $svc | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject }
+          Write-Host "---- registry keys mentioning Dia ----"
+          Get-ChildItem HKCU:\Software -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Dia|BrowserCompany|Atlassian' } | Select-Object -ExpandProperty Name
+          Write-Host "---- profile folder candidates ----"
+          Get-ChildItem $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Dia|BrowserCompany|Atlassian' } | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName | Select-Object -ExpandProperty Name }
